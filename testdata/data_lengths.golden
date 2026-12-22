@@ -1,0 +1,9 @@
+# DATA frame lengths WriteVec sends for one RPC TPayload frame (head 148 B: Msg 88 + Payload 56 + 4-byte length;
+# pad = ((4 + n + 7) & ~7) - 4 - n), send window unlimited, MaxMessageSize 65536 (65524 per DATA frame), directMin 4096.
+# Format: <payload bytes> <head bytes> <pad bytes> <DATA frame lengths, comma separated>. Go (yamux TestWriteVec) and
+# Python (claw_rpc yamux write_parts) both compare against this file.
+1024 148 4 1176
+4096 148 4 148,4100
+65520 148 4 148,65524
+65536 148 4 148,65524,16
+1048576 148 4 148,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,65524,196
