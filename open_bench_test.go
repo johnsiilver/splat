@@ -67,8 +67,12 @@ func benchConnPair(b *testing.B) (client, server net.Conn) {
 // during the measurement. Both sessions close in b.Cleanup.
 func benchSessions(b *testing.B) (client, server *Session) {
 	b.Helper()
+	return benchSessionsWithConfig(b, DefaultConfig())
+}
+
+func benchSessionsWithConfig(b *testing.B, conf *Config) (client, server *Session) {
+	b.Helper()
 	cc, sc := benchConnPair(b)
-	conf := DefaultConfig()
 	conf.EnableKeepAlive = false
 	client, err := Client(quietCtx, cc, conf, nil)
 	if err != nil {
@@ -206,8 +210,22 @@ func benchEcho(b *testing.B, rw io.ReadWriter) {
 // BenchmarkStreamRoundTrip measures one 64-byte request and one 64-byte reply on one already-open muxed stream: the
 // muxer's per-message overhead.
 func BenchmarkStreamRoundTrip(b *testing.B) {
+	benchStreamRoundTrip(b, false)
+}
+
+func BenchmarkStreamRoundTripDirectWrite(b *testing.B) {
+	benchStreamRoundTrip(b, true)
+}
+
+func benchStreamRoundTrip(b *testing.B, direct bool) {
+	b.Helper()
 	ctx := b.Context()
-	client, server := benchSessions(b)
+	conf := DefaultConfig()
+	conf.DirectWrite = direct
+	client, server := benchSessionsWithConfig(b, conf)
+	if direct && client.direct == nil {
+		b.Skip("direct writes are unavailable on this socket")
+	}
 	cs, err := client.OpenStream(ctx)
 	if err != nil {
 		b.Fatalf("BenchmarkStreamRoundTrip: OpenStream: %s", err)

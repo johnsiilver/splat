@@ -134,6 +134,8 @@ type Session struct {
 	// the send loop exited (rule W1).
 	queue *sendQueue
 
+	direct *directWriter
+
 	// writev is the connection's vectored writer, or nil when it has none: the send loop then copies the small parts of
 	// a batch into stage, which has capacity stageCap only then, and writes each large frame, head or body on its own
 	// (see writeStaged).
@@ -242,6 +244,9 @@ func newSession(ctx gcontext.Context, config *Config, conn net.Conn, client bool
 	}
 	if s.writev == nil {
 		s.stage = make([]byte, 0, stageCap)
+	}
+	if config.DirectWrite {
+		s.direct = directWriterFor(conn)
 	}
 	var reader io.Reader = &countReader{r: conn, n: &s.readBytes}
 	if config.ReadBufSize > 0 {
@@ -473,6 +478,11 @@ func (s *Session) close(shutdownErr error, sendGoAway bool, errCode uint32) erro
 
 	s.conn.Close()
 	<-s.sendDoneCh
+	if d := s.direct; d != nil {
+		d.mu.Lock()
+		d.discardTail(s)
+		d.mu.Unlock()
+	}
 	// The send loop has exited: everything left in the queue, and every refused marker on the drain list, is
 	// released here exactly once (plan R2-02).
 	s.queue.drainAll(s.ctx)
@@ -496,7 +506,8 @@ type closeWriter interface {
 
 // finalGoAway writes a GoAway with code straight to the connection, waiting at most goAwayWaitTime; close calls it with
 // shutdownLock held, after the send loop exited, so nothing else writes. A connection without SetWriteDeadline support
-// gets no GoAway, as the write could block forever.
+// gets no GoAway, as the write could block forever. A partially written direct frame shares the GoAway's write deadline
+// and must finish first so the GoAway starts at a frame boundary.
 //
 // When the write succeeded and the connection has a write-side half-close (closeWriter), it half-closes the connection,
 // so the peer reads the GoAway and then EOF, and keeps reading what the peer still sends until EOF, an error, or
@@ -513,6 +524,17 @@ func (s *Session) finalGoAway(code uint32) {
 	ga := s.goAway(code)
 	if err := s.conn.SetWriteDeadline(time.Now().Add(goAwayWaitTime)); err != nil {
 		return
+	}
+	if d := s.direct; d != nil {
+		d.mu.Lock()
+		err := d.err
+		if err == nil && !d.tail.IsZero() {
+			err = s.writeDirectTail()
+		}
+		d.mu.Unlock()
+		if err != nil {
+			return // The connection is closing and cannot carry a complete GoAway.
+		}
 	}
 	_, err := s.conn.Write(ga[:]) // there's nothing we can do on error here
 	s.conn.SetWriteDeadline(time.Time{})
@@ -795,7 +817,7 @@ func (s *Session) sendFrame(f *flow, hdr header, body []byte, small, end bool, d
 		s.sendHook(hdr)
 	}
 
-	// duplicate as we're sending this async. Each frame has its own owner until the send loop takes it over.
+	// Copy the frame so it can also be queued. Each frame has its own owner until the send loop takes it over.
 	ctx := s.ctx
 	buf := buffers.Get(ctx, gsync.NextOwner(), headerSize+len(body))
 	b := buf.Bytes()
@@ -803,6 +825,12 @@ func (s *Session) sendFrame(f *flow, hdr header, body []byte, small, end bool, d
 	copycount.Copy(copycount.YamuxSend, copy(b[headerSize:], body))
 
 	it := sendItem{hdr: hdr, frame: buf, wire: headerSize + len(body), flow: f, small: small, end: end, syn: isSYN(f, hdr, len(body))}
+	if s.direct != nil {
+		if handled, err := s.tryDirect(&it, deadline); handled {
+			it.frame.Release(ctx)
+			return err
+		}
+	}
 	if err := s.enqueue(it, len(body) == 0 && isCtrl(hdr), deadline, waitForShutDown); err != nil {
 		buf.Release(ctx)
 		return err
@@ -963,42 +991,66 @@ func (s *Session) sendLoop() error {
 			batch[i].release(ctx)
 		}
 	}
+	d := s.direct
+	n := 0
 	for {
+		d.lock()
 		// yield after processing the last message, if we've shutdown.
-		select {
-		case <-s.shutdownCh:
+		if s.IsClosed() {
+			d.unlock()
+			release(n)
 			return nil
-		default:
 		}
-
-		n := 0
-		// Make sure to send any pings & pongs first so they don't get stuck behind writes.
-		select {
-		case pingID := <-s.pingCh:
-			batch[n] = s.controlItem(ctx, typePing, flagSYN, pingID)
-			n++
-		case pingID := <-s.pongCh:
-			batch[n] = s.controlItem(ctx, typePing, flagACK, pingID)
-			n++
-		default:
+		if d != nil {
+			if d.err == nil && !d.tail.IsZero() {
+				if err := extendWriteDeadline(time.Now()); err != nil {
+					d.err = classify(ctx, errors.TypeConnWrite, err)
+				} else {
+					d.err = s.writeDirectTail()
+				}
+			}
+			if d.err != nil {
+				err := d.err
+				d.unlock()
+				release(n)
+				return err
+			}
 		}
-		n += s.takeItems(batch[n:])
 		if n == 0 {
+			// Make sure to send any pings & pongs first so they don't get stuck behind writes.
+			select {
+			case pingID := <-s.pingCh:
+				batch[n] = s.controlItem(ctx, typePing, flagSYN, pingID)
+				n++
+			case pingID := <-s.pongCh:
+				batch[n] = s.controlItem(ctx, typePing, flagACK, pingID)
+				n++
+			default:
+			}
+			n += s.takeItems(batch[n:])
+		}
+		if n == 0 {
+			d.unlock()
 			select {
 			case <-s.queue.notify:
 				continue
 			case pingID := <-s.pingCh:
-				batch[n] = s.controlItem(ctx, typePing, flagSYN, pingID)
+				batch[0] = s.controlItem(ctx, typePing, flagSYN, pingID)
 			case pingID := <-s.pongCh:
-				batch[n] = s.controlItem(ctx, typePing, flagACK, pingID)
+				batch[0] = s.controlItem(ctx, typePing, flagACK, pingID)
 			case <-s.shutdownCh:
-				return nil
+				continue
 			}
-			n++
+			n = 1
+			continue
 		}
 
 		start := time.Now()
 		if err := extendWriteDeadline(start); err != nil {
+			if d != nil {
+				d.err = err
+			}
+			d.unlock()
 			release(n)
 			return classify(ctx, errors.TypeConnWrite, err)
 		}
@@ -1014,15 +1066,15 @@ func (s *Session) sendLoop() error {
 			err = s.writeStaged(batch[:n])
 		}
 		busy := time.Since(start)
+		if d != nil {
+			d.err = err
+		}
+		d.unlock()
 		release(n)
+		n = 0
 
 		if err != nil {
-			if os.IsTimeout(err) {
-				// Keep the connection's error: ErrConnectionWriteTimeout says which valve tripped, the wrapped error
-				// what the connection reported. Both stay reachable with errors.Is and errors.As.
-				return writeTimeoutErr(ctx, err)
-			}
-			return classify(ctx, errors.TypeConnWrite, err)
+			return s.connWriteErr(err)
 		}
 		if !s.adaptive {
 			continue
@@ -1031,6 +1083,13 @@ func (s *Session) sendLoop() error {
 			s.queue.setLimit(budget)
 		}
 	}
+}
+
+func (s *Session) connWriteErr(err error) error {
+	if os.IsTimeout(err) {
+		return writeTimeoutErr(s.ctx, err)
+	}
+	return classify(s.ctx, errors.TypeConnWrite, err)
 }
 
 // takeItems moves queued items into dst and takes over their copied frames (takeQueued).
