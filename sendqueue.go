@@ -493,6 +493,14 @@ func (q *sendQueue) dataParks(wire int) bool {
 	return len(q.dataWait) > 0 || !q.dataFits(wire)
 }
 
+// directReady reports whether a direct write can proceed without passing a queued frame or splitting an open unit.
+func (q *sendQueue) directReady(it *sendItem) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return !q.closed && len(q.items) == 0 && len(q.ctrl) == 0 && len(q.sparse) == 0 &&
+		len(q.dataWait) == 0 && len(q.ctrlWait) == 0 && (it.flow == nil || !it.flow.open || it.hdr.MsgType() != typeData)
+}
+
 // tryPut queues it in its lane (the control lane when ctrl) if the lane has room; on putFull nothing changed. A data
 // item finds no room while the data wait list is non-empty (no barging, see sendQueue).
 func (q *sendQueue) tryPut(it sendItem, ctrl bool) putResult {

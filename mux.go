@@ -37,6 +37,12 @@ type Config struct {
 	// pong-wait windows are built from it, and zero would time every write and every ping out at once.
 	ConnectionWriteTimeout time.Duration
 
+	// DirectWrite lets the caller send small frames on an idle Unix stream socket without waking the send loop.
+	// The limit is 16 KiB or half the socket's send buffer, whichever is smaller. A frame that would block is queued;
+	// after a partial write, the send loop finishes the frame before writing any others. Off by default; supported
+	// on macOS and Linux.
+	DirectWrite bool
+
 	// MaxIncomingStreams is maximum number of concurrent incoming streams
 	// that we accept. If the peer tries to open more streams, those will be
 	// reset immediately. Zero is valid: the session accepts no incoming stream (every SYN from the peer is answered
